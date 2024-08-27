@@ -8,6 +8,8 @@ use seccompiler::SeccompAction;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
 
 use lazy_static::lazy_static;
@@ -17,10 +19,19 @@ use xen_bindings::bindings::ioreq;
 
 use super::{
     guest::XenGuest, interrupt::XenInterrupt, mmio::XenMmio, supported_devices::SUPPORTED_DEVICES,
-    Error, Result, XsHandle, BACKEND_PATH,
+    vmsg::XenVmsg, Error, Result, XsHandle, BACKEND_PATH,
 };
 
 pub const VIRTIO_MMIO_IO_SIZE: u64 = 0x200;
+
+/// Virtio transport used with the guest.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq)]
+enum Transport {
+    /// Virtio MMIO
+    Mmio,
+    /// Virtio message
+    Msg,
+}
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -31,6 +42,9 @@ struct DeviceArgs {
     /// Memory mapping, foreign or grant.
     #[clap(short, long)]
     foreign_mapping: bool,
+    /// Virtio transport.
+    #[clap(short, long, value_enum, default_value_t = Transport::Mmio)]
+    transport: Transport,
 }
 
 struct DeviceInfo {
@@ -69,7 +83,8 @@ lazy_static! {
 
 pub struct XenDevice {
     pub gdev: Mutex<Generic>,
-    pub mmio: Mutex<XenMmio>,
+    pub mmio: Option<Mutex<XenMmio>>,
+    pub vmsg: Option<Mutex<XenVmsg>>,
     // Keeps the xenstore connection of the device open.
     pub _xsh: XsHandle,
     pub dev_id: u32,
@@ -116,11 +131,20 @@ impl XenDevice {
         )
         .map_err(Error::VhostFrontendError)?;
 
-        let mmio = XenMmio::new(&gdev, guest.clone(), addr, DEVICE_ARGS.foreign_mapping)?;
+        let msg = DEVICE_ARGS.transport == Transport::Msg;
+
+        let (mmio, vmsg) = if msg {
+            let vmsg = XenVmsg::new(&gdev, guest.clone(), addr, DEVICE_ARGS.foreign_mapping)?;
+            (None, Some(Mutex::new(vmsg)))
+        } else {
+            let mmio = XenMmio::new(&gdev, guest.clone(), addr, DEVICE_ARGS.foreign_mapping)?;
+            (Some(Mutex::new(mmio)), None)
+        };
 
         let dev = Arc::new(Self {
             gdev: Mutex::new(gdev),
-            mmio: Mutex::new(mmio),
+            mmio,
+            vmsg,
             _xsh: xsh,
             dev_id,
             addr,
@@ -129,7 +153,30 @@ impl XenDevice {
             interrupt: Mutex::new(None),
         });
 
-        *dev.interrupt.lock().unwrap() = Some(XenInterrupt::new(dev.clone()));
+        if msg {
+            // Wait for the host to create the misc device.
+            let mut logged = false;
+
+            loop {
+                let vmsg = dev.vmsg.as_ref().unwrap();
+                let ret = vmsg.lock().unwrap().setup_vmsg_events(dev.clone());
+
+                match ret {
+                    Ok(()) => break,
+                    Err(e) if !logged => {
+                        println!("Waiting for the virtio-msg device: {:?}", e);
+                        logged = true;
+                    }
+                    Err(_) => (),
+                }
+
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        // Virtio MMIO interrupts the guest with an irqfd, virtio-msg with an event.
+        *dev.interrupt.lock().unwrap() = Some(XenInterrupt::new(dev.clone(), !msg));
+
         Ok(dev)
     }
 
@@ -156,7 +203,16 @@ impl XenDevice {
     }
 
     pub fn io_event(&self, ioreq: &mut ioreq) -> Result<()> {
-        self.mmio.lock().unwrap().io_event(ioreq, self)
+        match &self.mmio {
+            Some(mmio) => mmio.lock().unwrap().io_event(ioreq, self),
+            None => self
+                .vmsg
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .io_event(ioreq, self),
+        }
     }
 
     pub fn exit(&self) {

@@ -237,7 +237,7 @@ impl XenMmio {
                     && (self.status & VIRTIO_CONFIG_S_FEATURES_OK) == 0
                 {
                     if (self.driver_features & (1 << VIRTIO_F_VERSION_1)) == 0 {
-                        return Err(Error::MmioLegacyNotSupported);
+                        return Err(Error::VirtioLegacyNotSupported);
                     }
                     dev.gdev
                         .lock()

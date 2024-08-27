@@ -10,6 +10,7 @@ mod guest;
 mod interrupt;
 mod mmio;
 mod supported_devices;
+mod vmsg;
 mod xdm;
 mod xec;
 mod xfm;
@@ -32,8 +33,8 @@ pub enum Error {
     InvalidDomainInfo(usize, u16, usize),
     #[error("Invalid MMIO {0:} Address {1:?}")]
     InvalidMmioAddr(&'static str, u64),
-    #[error("MMIO Legacy not supported by Guest")]
-    MmioLegacyNotSupported,
+    #[error("Virtio Legacy not supported by Guest")]
+    VirtioLegacyNotSupported,
     #[error("Invalid feature select {0:}")]
     InvalidFeatureSel(u32),
     #[error("Invalid MMIO direction {0:}")]
@@ -54,6 +55,8 @@ pub enum Error {
     ParseFailure(ParseIntError),
     #[error("Failed to create epoll context: {0:?}")]
     EpollCreateFd(io::Error),
+    #[error("Failed to open virtio-msg device: {0:?}")]
+    VirtioMsgOpenFailed(io::Error),
     #[error("Failed to open XS file")]
     FileOpenFailed,
     #[error("Failed to add event to epoll: {0:?}")]
@@ -68,6 +71,12 @@ pub enum Error {
     VirtqueueAddrNotSet,
     #[error("Invalid virtqueue size: {0}")]
     InvalidQueueSize(u32),
+    #[error("Invalid request type: {0:x}")]
+    InvalidReqType(u8),
+    #[error("Invalid virtqueue: {0}")]
+    InvalidVirtqueue(u32),
+    #[error("Invalid size: {0:x}")]
+    InvalidSize(u8),
 }
 
 fn main() -> Result<()> {
