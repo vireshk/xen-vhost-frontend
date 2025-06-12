@@ -18,6 +18,7 @@ mod xs;
 
 use std::{io, num::ParseIntError, str, thread::Builder};
 
+use device::XenDevice;
 use frontend::XenFrontend;
 use xs::XsHandle;
 
@@ -80,6 +81,15 @@ pub enum Error {
 }
 
 fn main() -> Result<()> {
+    // Loopback, a single device on the host without Xen.
+    if device::is_loopback() {
+        let _dev = XenDevice::new(0, None)?;
+
+        loop {
+            std::thread::park();
+        }
+    }
+
     let frontend = XenFrontend::new()?;
     let mut xsh = XsHandle::new_with_epoll()?;
     xsh.create_watch(BACKEND_PATH.to_string(), BACKEND_PATH.to_string())?;

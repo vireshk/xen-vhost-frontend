@@ -268,11 +268,11 @@ impl XenMmio {
             }
             VIRTIO_MMIO_QUEUE_READY => {
                 if ioreq.data == 1 {
-                    self.init_vq(dev.guest.fe_domid)?;
+                    self.init_vq(dev.guest().fe_domid)?;
 
                     // Wait for all virtqueues to get initialized.
                     if self.queues.len() == self.queues_count {
-                        self.activate_device(dev, dev.guest.fe_domid)?;
+                        self.activate_device(dev, dev.guest().fe_domid)?;
                     }
                 } else {
                     self.destroy_vq();

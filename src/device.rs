@@ -31,6 +31,8 @@ enum Transport {
     Mmio,
     /// Virtio message
     Msg,
+    /// Virtio message loopback, a device on the host without Xen
+    Loopback,
 }
 
 #[derive(Parser, Debug)]
@@ -45,6 +47,9 @@ struct DeviceArgs {
     /// Virtio transport.
     #[clap(short, long, value_enum, default_value_t = Transport::Mmio)]
     transport: Transport,
+    /// Device name for loopback test.
+    #[clap(short = 'd', long, default_value = "i2c")]
+    device: String,
 }
 
 struct DeviceInfo {
@@ -81,28 +86,45 @@ lazy_static! {
     static ref DEVICE_ARGS: DeviceArgs = DeviceArgs::parse();
 }
 
+pub fn is_loopback() -> bool {
+    DEVICE_ARGS.transport == Transport::Loopback
+}
+
 pub struct XenDevice {
     pub gdev: Mutex<Generic>,
     pub mmio: Option<Mutex<XenMmio>>,
     pub vmsg: Option<Mutex<XenVmsg>>,
     // Keeps the xenstore connection of the device open.
-    pub _xsh: XsHandle,
+    pub _xsh: Option<XsHandle>,
     pub dev_id: u32,
     pub addr: u64,
     pub irq: u8,
-    pub guest: Arc<XenGuest>,
+    // None for loopback
+    pub guest: Option<Arc<XenGuest>>,
     interrupt: Mutex<Option<Arc<XenInterrupt>>>,
 }
 
 impl XenDevice {
-    pub fn new(dev_id: u32, guest: Arc<XenGuest>) -> Result<Arc<Self>> {
-        let mut xsh = XsHandle::new()?;
-        let be = xsh.connect_dom(dev_id, guest.fe_domid)?;
+    pub fn new(dev_id: u32, guest: Option<Arc<XenGuest>>) -> Result<Arc<Self>> {
+        let (xsh, compatible, addr, irq) = if let Some(guest) = &guest {
+            let mut xsh = XsHandle::new()?;
+            let be = xsh.connect_dom(dev_id, guest.fe_domid)?;
 
-        let dev_dir = format!("{}/{}/{}", BACKEND_PATH, guest.fe_domid, dev_id);
-        let compatible = xsh.read_str(&dev_dir, "type")?;
-        let addr = xsh.read_int(&be, "base")? as u64;
-        let irq = xsh.read_int(&be, "irq")? as u8;
+            let dev_dir = format!("{}/{}/{}", BACKEND_PATH, guest.fe_domid, dev_id);
+            let compatible = xsh.read_str(&dev_dir, "type")?;
+            let addr = xsh.read_int(&be, "base")? as u64;
+            let irq = xsh.read_int(&be, "irq")? as u8;
+
+            (Some(xsh), compatible, addr, irq)
+        } else {
+            let val = SUPPORTED_DEVICES
+                .iter()
+                .find(|(name, _)| *name == DEVICE_ARGS.device)
+                .ok_or(Error::XenDevNotSupported(DEVICE_ARGS.device.clone()))?
+                .1;
+
+            (None, format!("virtio,device{}", val), 0, 0)
+        };
 
         let mut devices = DEVICES.lock().unwrap();
         let dev = devices
@@ -131,13 +153,18 @@ impl XenDevice {
         )
         .map_err(Error::VhostFrontendError)?;
 
-        let msg = DEVICE_ARGS.transport == Transport::Msg;
+        let msg = DEVICE_ARGS.transport != Transport::Mmio;
 
         let (mmio, vmsg) = if msg {
             let vmsg = XenVmsg::new(&gdev, guest.clone(), addr, DEVICE_ARGS.foreign_mapping)?;
             (None, Some(Mutex::new(vmsg)))
         } else {
-            let mmio = XenMmio::new(&gdev, guest.clone(), addr, DEVICE_ARGS.foreign_mapping)?;
+            let mmio = XenMmio::new(
+                &gdev,
+                guest.clone().unwrap(),
+                addr,
+                DEVICE_ARGS.foreign_mapping,
+            )?;
             (Some(Mutex::new(mmio)), None)
         };
 
@@ -177,6 +204,11 @@ impl XenDevice {
         // Virtio MMIO interrupts the guest with an irqfd, virtio-msg with an event.
         *dev.interrupt.lock().unwrap() = Some(XenInterrupt::new(dev.clone(), !msg));
 
+        // Loopback: add the device now that its messages and events are handled.
+        if dev.guest.is_none() {
+            XenVmsg::add_device(0)?;
+        }
+
         Ok(dev)
     }
 
@@ -186,8 +218,12 @@ impl XenDevice {
         self.interrupt.lock().unwrap().as_ref().unwrap().clone()
     }
 
+    pub fn guest(&self) -> &Arc<XenGuest> {
+        self.guest.as_ref().unwrap()
+    }
+
     pub fn setup_ioreq(&self) -> Result<()> {
-        self.guest
+        self.guest()
             .xdm
             .lock()
             .unwrap()
@@ -195,7 +231,7 @@ impl XenDevice {
     }
 
     pub fn destroy_ioreq(&self) -> Result<()> {
-        self.guest
+        self.guest()
             .xdm
             .lock()
             .unwrap()

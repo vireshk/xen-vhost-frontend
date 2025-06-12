@@ -91,7 +91,7 @@ impl XenGuest {
     }
 
     pub fn add_device(self: Arc<Self>, dev_id: u32) -> Result<Arc<XenDevice>> {
-        let dev = XenDevice::new(dev_id, self.clone())?;
+        let dev = XenDevice::new(dev_id, Some(self.clone()))?;
         self.devices.lock().unwrap().push(dev.clone());
 
         println!("Created device {} / {}", self.fe_domid, dev_id);

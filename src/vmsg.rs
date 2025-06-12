@@ -25,8 +25,7 @@ use vm_memory::{GuestMemoryRegion, MmapRange, MmapRegion, MmapXenFlags};
 
 use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
 
-use super::guest::XenGuest;
-use super::{device::XenDevice, epoll::XenEpoll, Error, Result};
+use super::{device::XenDevice, epoll::XenEpoll, guest::XenGuest, Error, Result};
 use xen_bindings::bindings::{ioreq, IOREQ_READ, IOREQ_WRITE, XC_PAGE_SHIFT, XC_PAGE_SIZE};
 use xen_ioctls::xc_domain_info;
 
@@ -333,6 +332,16 @@ impl VirtioMsg {
     }
 }
 
+// Userspace device bus, include/uapi/linux/virtio_msg_userdev.h
+#[repr(C)]
+struct VirtioMsgUserdevInfo {
+    dev_num: u32,
+}
+
+use vmm_sys_util::{ioctl_ioc_nr, ioctl_iow_nr};
+
+ioctl_iow_nr!(VIRTIO_MSG_USERDEV_ADD, 'P' as u32, 0, VirtioMsgUserdevInfo);
+
 const GUEST_RAM0_BASE: u64 = 0x40000000; // 3GB of low RAM @ 1GB
 const XEN_GRANT_ADDR_OFF: u64 = 1 << 63;
 
@@ -374,7 +383,8 @@ pub struct XenVmsg {
     regions: Vec<GuestRegionMmap>,
     foreign_mapping: bool,
     guest_size: usize,
-    guest: Arc<XenGuest>,
+    // None for loopback
+    guest: Option<Arc<XenGuest>>,
     request: VirtioMsg,
     response: VirtioMsg,
     respond: bool,
@@ -384,12 +394,15 @@ pub struct XenVmsg {
 impl XenVmsg {
     pub fn new(
         gdev: &Generic,
-        guest: Arc<XenGuest>,
+        guest: Option<Arc<XenGuest>>,
         addr: u64,
         foreign_mapping: bool,
     ) -> Result<Self> {
         let sizes = gdev.queue_max_sizes();
-        let guest_size = get_dom_size(guest.fe_domid)?;
+        let guest_size = match &guest {
+            Some(guest) => get_dom_size(guest.fe_domid)?,
+            None => 0,
+        };
 
         let mut vmsg = Self {
             addr,
@@ -411,7 +424,7 @@ impl XenVmsg {
         for (index, size) in sizes.iter().enumerate() {
             let kick = EventFd::new(EFD_NONBLOCK).unwrap();
 
-            {
+            if let Some(guest) = &guest {
                 let xfm = guest.xfm.lock().unwrap();
                 let ioreq = xfm.ioreq(0).unwrap();
                 let xec = guest.xec.lock().unwrap();
@@ -437,8 +450,10 @@ impl XenVmsg {
 
         // Foreign memory must be mapped in advance as it takes considerable amount of time to do
         // it, and doing it later times out the guest kernel.
-        if foreign_mapping {
-            vmsg.map_foreign_region(guest.fe_domid)?;
+        if let Some(guest) = &guest {
+            if foreign_mapping {
+                vmsg.map_foreign_region(guest.fe_domid)?;
+            }
         }
 
         Ok(vmsg)
@@ -891,6 +906,50 @@ impl XenVmsg {
         Ok(())
     }
 
+    // Loopback: add the device to the userspace device bus, its driver probes before this returns.
+    pub(crate) fn add_device(dev_num: u32) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/virtio-msg-userdev")
+            .map_err(|_| Error::FileOpenFailed)?;
+
+        let info = VirtioMsgUserdevInfo { dev_num };
+
+        // SAFETY: The ioctl only reads `info`, which outlives the call.
+        let ret =
+            unsafe { vmm_sys_util::ioctl::ioctl_with_ref(&file, VIRTIO_MSG_USERDEV_ADD(), &info) };
+        if ret < 0 {
+            return Err(Error::XenIoctlError(std::io::Error::last_os_error()));
+        }
+
+        println!("Device {} added to the virtio-msg bus", dev_num);
+        Ok(())
+    }
+
+    // Loopback: the whole shared memory region, the virtqueues are allocated at its start.
+    fn map_mem(&mut self, addr: u64) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/virtio-msg-userdev")
+            .unwrap();
+
+        let size = 0x800000; // Fix the size to 8 MB for now
+
+        let region =
+            GuestRegionMmap::from_range(GuestAddress(addr), size, Some(FileOffset::new(file, 0)))
+                .unwrap();
+
+        self.regions.push(region);
+
+        Ok(())
+    }
+
+    fn domid(&self) -> Option<u16> {
+        self.guest.as_ref().map(|guest| guest.fe_domid)
+    }
+
     fn init_vq(&mut self, index: usize) -> Result<()> {
         let vq = &mut self.vq[index];
         let kick = vq.kick.try_clone().unwrap();
@@ -917,8 +976,10 @@ impl XenVmsg {
 
         vq.ready = 1;
 
-        if !self.foreign_mapping {
-            self.map_grant_queue_regions(&queue, vq_size as usize, self.guest.fe_domid)?;
+        if let Some(domid) = self.domid() {
+            if !self.foreign_mapping {
+                self.map_grant_queue_regions(&queue, vq_size as usize, domid)?;
+            }
         }
 
         self.queues.push((index, queue, kick));
@@ -938,8 +999,13 @@ impl XenVmsg {
 
     fn activate_device(&mut self, dev: &XenDevice) -> Result<()> {
         // Map rest of the memory, now that all the queues are mapped.
-        if !self.foreign_mapping {
-            self.map_grant_remaining_regions(self.guest.fe_domid)?;
+        match self.domid() {
+            Some(domid) => {
+                if !self.foreign_mapping {
+                    self.map_grant_remaining_regions(domid)?;
+                }
+            }
+            None => self.map_mem(self.vq[0].desc)?,
         }
 
         dev.gdev
@@ -970,14 +1036,19 @@ impl Drop for XenVmsg {
             handle.join().unwrap();
         }
 
-        let xfm = self.guest.xfm.lock().unwrap();
+        let guest = match &self.guest {
+            Some(guest) => guest,
+            None => return,
+        };
+
+        let xfm = guest.xfm.lock().unwrap();
         let ioreq = xfm.ioreq(0).unwrap();
-        let xec = self.guest.xec.lock().unwrap();
+        let xec = guest.xec.lock().unwrap();
 
         for (index, vq) in self.vq.iter().enumerate() {
             let kick = vq.kick.try_clone().unwrap();
 
-            self.guest
+            guest
                 .xdm
                 .lock()
                 .unwrap()

@@ -40,7 +40,7 @@ impl XenInterrupt {
         if is_irqfd {
             xen_int
                 .dev
-                .guest
+                .guest()
                 .xdm
                 .lock()
                 .unwrap()
@@ -79,7 +79,7 @@ impl XenInterrupt {
     pub fn exit(&self) {
         if self.is_irqfd {
             self.dev
-                .guest
+                .guest()
                 .xdm
                 .lock()
                 .unwrap()
