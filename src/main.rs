@@ -64,6 +64,10 @@ pub enum Error {
     XBInvalidState,
     #[error("Failed to kick backend: {0:?}")]
     EventFdWriteFailed(io::Error),
+    #[error("Virtqueue address not set")]
+    VirtqueueAddrNotSet,
+    #[error("Invalid virtqueue size: {0}")]
+    InvalidQueueSize(u32),
 }
 
 fn main() -> Result<()> {

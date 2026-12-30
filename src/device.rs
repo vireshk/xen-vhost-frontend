@@ -70,7 +70,8 @@ lazy_static! {
 pub struct XenDevice {
     pub gdev: Mutex<Generic>,
     pub mmio: Mutex<XenMmio>,
-    pub xsh: XsHandle,
+    // Keeps the xenstore connection of the device open.
+    pub _xsh: XsHandle,
     pub dev_id: u32,
     pub addr: u64,
     pub irq: u8,
@@ -120,7 +121,7 @@ impl XenDevice {
         let dev = Arc::new(Self {
             gdev: Mutex::new(gdev),
             mmio: Mutex::new(mmio),
-            xsh,
+            _xsh: xsh,
             dev_id,
             addr,
             irq,

@@ -63,6 +63,9 @@ impl XenForeignMemory {
         unsafe { self.ioreq.offset(vcpu as isize) }
     }
 
+    // The ioreq page is shared memory, mapped from Xen and updated by it as well, the returned
+    // reference doesn't borrow from `self`.
+    #[allow(clippy::mut_from_ref)]
     pub fn ioreq(&self, vcpu: u32) -> Result<&mut ioreq> {
         let ioreq = self.ioreq_offset(vcpu);
 

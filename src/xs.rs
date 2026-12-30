@@ -133,10 +133,9 @@ impl XsHandle {
                 let dev_id = list[3].parse::<u32>().map_err(Error::ParseFailure)?;
                 let fe_domid = list[2].parse::<u16>().map_err(Error::ParseFailure)?;
 
-                let new = matches!(
-                    self.read_str(BACKEND_PATH, format!("{}/{}", fe_domid, dev_id).as_str()),
-                    Ok(_)
-                );
+                let new = self
+                    .read_str(BACKEND_PATH, format!("{}/{}", fe_domid, dev_id).as_str())
+                    .is_ok();
 
                 return Ok((fe_domid, dev_id, new));
             }

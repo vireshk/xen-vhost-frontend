@@ -27,7 +27,7 @@ impl XenEpoll {
     }
 
     pub fn wait(&self) -> Result<i32> {
-        let mut events = vec![EpollEvent::new(EventSet::empty(), 0); 1];
+        let mut events = [EpollEvent::new(EventSet::empty(), 0); 1];
 
         loop {
             match self.0.wait(-1, &mut events[..]) {

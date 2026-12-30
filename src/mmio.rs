@@ -102,7 +102,7 @@ impl XenMmio {
 
         let mut mmio = Self {
             addr,
-            magic: [b'v', b'i', b'r', b't'],
+            magic: *b"virt",
             version: 2,
             vendor_id: 0x4d564b4c,
             status: 0,
@@ -380,7 +380,7 @@ impl XenMmio {
         // Sort the already added regions by start address.
         self.sort_regions();
 
-        let mut regions: Vec<GuestRegionMmap> = self.regions.drain(..).collect();
+        let mut regions: Vec<GuestRegionMmap> = std::mem::take(&mut self.regions);
         let mut offset = XEN_GRANT_ADDR_OFF;
 
         for region in &regions {
@@ -415,10 +415,10 @@ impl XenMmio {
         let used = ((vq.used_hi as u64) << 32) | vq.used_lo as u64;
 
         if desc == 0 || avail == 0 || used == 0 {
-            panic!();
+            return Err(Error::VirtqueueAddrNotSet);
         }
 
-        let mut queue = Queue::new(vq_size as u16).unwrap();
+        let mut queue = Queue::new(vq_size as u16).map_err(|_| Error::InvalidQueueSize(vq_size))?;
         queue.set_desc_table_address(Some((desc & 0xFFFFFFFF) as u32), Some((desc >> 32) as u32));
         queue.set_avail_ring_address(
             Some((avail & 0xFFFFFFFF) as u32),
@@ -444,7 +444,7 @@ impl XenMmio {
 
     fn mem(&mut self) -> GuestMemoryAtomic<GuestMemoryMmap> {
         GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_regions(self.regions.drain(..).collect()).unwrap(),
+            GuestMemoryMmap::from_regions(std::mem::take(&mut self.regions)).unwrap(),
         )
     }
 
@@ -457,7 +457,11 @@ impl XenMmio {
         dev.gdev
             .lock()
             .unwrap()
-            .activate(self.mem(), dev.interrupt(), self.queues.drain(..).collect())
+            .activate(
+                self.mem(),
+                dev.interrupt(),
+                std::mem::take(&mut self.queues),
+            )
             .map_err(Error::VhostFrontendActivateError)
     }
 
