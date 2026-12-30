@@ -7,6 +7,39 @@ Rust based `vhost-user` backends.
 
 This is only tested for `AARCH64` currently.
 
+It supports the following setups:
+
+- Xen guests over Virtio MMIO (default).
+- Xen guests over Virtio message (virtio-msg).
+- Virtio message loopback, without Xen, where the virtio devices are used by
+  the same Linux kernel that runs `xen-vhost-frontend`, through the kernel's
+  virtio-msg userspace device bus. This is useful for testing the virtio-msg
+  transport and the `vhost-user` backends without a hypervisor.
+
+## Build and run options
+
+The same binary supports all the setups, built with `cargo build --release`
+(add `--target aarch64-unknown-linux-gnu` when cross compiling). The setup is
+selected at runtime:
+
+| Setup                     | Run                                         |
+|---------------------------|---------------------------------------------|
+| Xen, Virtio MMIO          | `--transport mmio`                          |
+| Xen, Virtio message       | `--transport msg`                           |
+| Virtio message loopback   | `--transport loopback --device <name>`      |
+
+## Command line options
+
+- `-s`, `--socket-path <path>` (all setups): directory of the `vhost-user`
+  sockets, see below.
+- `-f`, `--foreign-mapping` (Xen): use foreign memory mappings instead of
+  grant mappings, see below.
+- `-t`, `--transport <mmio|msg|loopback>` (all setups): virtio transport,
+  `mmio` by default. `mmio` and `msg` are used with Xen guests, `loopback`
+  with the virtio-msg userspace device bus, without Xen.
+- `-d`, `--device <name>` (loopback): device to create, `i2c` by default. The
+  name is one of the devices in `src/supported_devices.rs`.
+
 ## Key components
 
 - [xen-vhost-frontend](https://github.com/vireshk/xen-vhost-frontend/tree/main)
@@ -30,8 +63,8 @@ This is only tested for `AARCH64` currently.
 
   ```
 
-  xen-vhost-frontend accepts two arguments as of now, "socket-path" and
-  "foreign-mapping".
+  The "socket-path" and "foreign-mapping" arguments are described below, see
+  "Command line options" above for the rest.
 
   "socket-path" is the path where the socket will be present. xen-vhost-frontend
   looks for a socket named in following format at this path:
@@ -80,7 +113,7 @@ This is only tested for `AARCH64` currently.
   CONFIG_XEN_GRANT_DMA_IOMMU, and CONFIG_XEN_VIRTIO.
 
 
-## Test Setup
+## Test Setup: Xen with Virtio MMIO
 
 The following steps lets one test I2C `vhost-device` on Xen.
 
@@ -171,6 +204,107 @@ The following steps lets one test I2C `vhost-device` on Xen.
 
   ```
   $ echo ds1338 0x20 > /sys/bus/i2c/devices/i2c-0/new_device
+  ```
+
+## Test Setup: Xen with Virtio message
+
+This uses the same setup as Virtio MMIO above, with the following differences:
+
+- The host kernel must provide the virtio-msg message interface
+  (`CONFIG_VIRTIO_MSG_IO`), which `xen-vhost-frontend` uses through
+  `/dev/virtio-msg-0`. `xen-vhost-frontend` waits for the device to show up.
+
+- Start `xen-vhost-frontend` with the `msg` transport:
+
+  ```
+  $ /root/xen-vhost-frontend/target/release/xen-vhost-frontend --socket-path /root/ --transport msg
+  ```
+
+  Device events are sent as virtio-msg events through `/dev/virtio-msg-0`,
+  instead of the Xen irqfd used with Virtio MMIO.
+
+## Test Setup: Virtio message loopback
+
+This runs everything in a single Linux instance, without Xen. The kernel's
+virtio-msg userspace device bus forwards the messages of the virtio drivers to
+`xen-vhost-frontend`, which passes the requests to the `vhost-user` backend.
+The following steps test the I2C `vhost-device` this way, with the backend
+controlling a real (emulated) I2C device of the same kernel.
+
+- Linux kernel
+
+  Use a kernel with virtio-msg support and enable the following config options:
+  CONFIG_VIRTIO_MSG, CONFIG_VIRTIO_MSG_USERDEV, and CONFIG_I2C_VIRTIO.
+
+  The memory used by the virtio devices is restricted to a reserved memory
+  region, which `xen-vhost-frontend` maps. Add a node for it to the device
+  tree, of 8 MiB at least, as `xen-vhost-frontend` maps 8 MiB of it:
+
+  ```
+  reserved-memory {
+      #address-cells = <2>;
+      #size-cells = <2>;
+      ranges;
+
+      dma-pool@100000000 {
+          compatible = "virtio,msg-userdev", "restricted-dma-pool";
+          reg = <0x1 0x00000000 0x0 0x00800000>; /* 8 MiB */
+      };
+  };
+  ```
+
+  The region must be within the RAM of the machine. With Qemu, dump its device
+  tree with `-machine virt,dumpdtb=virt.dtb`, decompile it with `dtc`, add the
+  node, compile it back and pass it with `-dtb`.
+
+- Run Linux via Qemu, with the I2C device:
+
+  ```
+  $ qemu-system-aarch64 -machine virt -cpu cortex-a57 -serial mon:stdio \
+    -device virtio-net-pci,netdev=net0 -netdev user,id=net0,hostfwd=tcp::8022-:22 \
+    -drive file=/home/debian-bullseye-arm64.qcow2,index=0,id=hd0,if=none,format=qcow2 \
+    -device virtio-scsi-pci -device scsi-hd,drive=hd0 \
+    -display none -m 8192 -smp 8 -kernel /home/Image -dtb /home/virt.dtb \
+    -append "root=/dev/sda2 console=ttyAMA0" \
+    -device ds1338,address=0x20
+  ```
+
+  `/dev/virtio-msg-userdev` and `/dev/virtio-msg-0` should be present once the
+  system is up.
+
+- Build `xen-vhost-frontend` and `vhost-device` as above.
+
+- Setup the I2C based RTC device for the backend
+
+  ```
+  $ echo ds1338 0x20 > /sys/bus/i2c/devices/i2c-0/new_device
+  $ echo 0-0020 > /sys/bus/i2c/devices/0-0020/driver/unbind
+  ```
+
+- Lets run everything
+
+  First start the I2C backend in the background, as above:
+
+  ```
+  $ /root/vhost-device/target/release/vhost-device-i2c -s /root/i2c.sock -c 1 -l 90c0000.i2c:32 &
+  ```
+
+  Then start `xen-vhost-frontend`, by providing the path of the socket. It
+  adds the device to the virtio-msg bus, with the `VIRTIO_MSG_USERDEV_ADD`
+  ioctl, and the virtio I2C driver probes it right away. The backend must be
+  running by then.
+
+  ```
+  $ /root/xen-vhost-frontend/target/release/xen-vhost-frontend --socket-path /root/ --transport loopback --device i2c &
+  ```
+
+  A new virtio I2C adapter shows up, find its number (`N` below) in
+  `/sys/bus/i2c/devices/i2c-*/name`. Create the RTC device on it, which
+  creates `/dev/rtc0` that can be configured with the standard `hwclock`
+  utility, with the requests going through the backend to the real device:
+
+  ```
+  $ echo ds1338 0x20 > /sys/bus/i2c/devices/i2c-N/new_device
   ```
 
 ## Sample domu.conf
